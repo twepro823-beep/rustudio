@@ -1297,7 +1297,8 @@ impl Document {
         let xml = (head.starts_with(b"<roblox") && !head.starts_with(b"<roblox!"))
             || head.starts_with(b"<?xml");
         if xml {
-            rbx_xml::from_reader_default(Cursor::new(head)).map_err(|e| e.to_string())
+            let clean = strip_invalid_xml_char_refs(head);
+            rbx_xml::from_reader_default(Cursor::new(clean.as_ref())).map_err(|e| e.to_string())
         } else {
             let clean = strip_binary_signature_chunks(bytes);
             rbx_binary::from_reader(Cursor::new(clean.as_ref())).map_err(|e| e.to_string())
@@ -3870,6 +3871,122 @@ mod studio_defaults_tests {
         assert_eq!(inst.name, "Idle");
         assert_eq!(inst.children().len(), 1);
     }
+
+    #[test]
+    fn decode_strips_invalid_xml_char_refs() {
+        let xml = concat!(
+            "<roblox version=\"4\">\n",
+            "  <Item class=\"HumanoidDescription\" referent=\"RBX0\">\n",
+            "    <Properties>\n",
+            "      <string name=\"Name\">Desc</string>\n",
+            "      <string name=\"EmotesDataInternal\">a&#24;b&#1;c&#x18;d&#0;e&#9;f&#127;g</string>\n",
+            "    </Properties>\n",
+            "    <Item class=\"Script\" referent=\"RBX1\">\n",
+            "      <Properties>\n",
+            "        <string name=\"Name\">TestScript</string>\n",
+            "        <ProtectedString name=\"Source\"><![CDATA[print(\"&#24;\")]]></ProtectedString>\n",
+            "      </Properties>\n",
+            "    </Item>\n",
+            "  </Item>\n",
+            "</roblox>\n",
+        );
+        let decoded = Document::decode(xml.as_bytes())
+            .expect("XML with Roblox control-char references must decode");
+        let child = decoded.root().children().first().copied().expect("decoded item must exist");
+        let inst = decoded.get_by_ref(child).unwrap();
+        assert_eq!(inst.class, "HumanoidDescription");
+        assert_eq!(inst.name, "Desc");
+        match inst.properties.get(&"EmotesDataInternal".into()) {
+            Some(rbx_types::Variant::String(s)) => assert_eq!(s, "abcde\tf\x7fg"),
+            other => panic!("unexpected EmotesDataInternal property: {other:?}"),
+        }
+        let script_ref = inst.children().first().copied().expect("script child must exist");
+        let script = decoded.get_by_ref(script_ref).unwrap();
+        match script.properties.get(&"Source".into()) {
+            Some(rbx_types::Variant::String(s)) => assert_eq!(s, "print(\"&#24;\")"),
+            other => panic!("unexpected Source property: {other:?}"),
+        }
+    }
+}
+
+/// Strips XML 1.0-invalid numeric character references (such as `&#24;` from
+/// Roblox's XML writer in `EmotesDataInternal` or `Text` properties) outside
+/// CDATA sections so `rbx_xml`'s strict XML 1.0 parser can decode `.rbxlx`
+/// files produced by Roblox Studio. Borrows without copying when none exist.
+fn strip_invalid_xml_char_refs(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let mut out: Option<Vec<u8>> = None;
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            if let Some(end_rel) = bytes[i + 9..].windows(3).position(|w| w == b"]]>") {
+                i = i + 9 + end_rel + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if bytes[i] == b'&' && bytes.get(i + 1) == Some(&b'#') {
+            if let Some((end, valid)) = parse_xml_char_ref(bytes, i) {
+                if !valid {
+                    let buf = out.get_or_insert_with(|| Vec::with_capacity(bytes.len()));
+                    buf.extend_from_slice(&bytes[copied..i]);
+                    copied = end;
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.extend_from_slice(&bytes[copied..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(bytes),
+    }
+}
+
+fn parse_xml_char_ref(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    let mut pos = start + 2;
+    let (radix, first_digit) = match bytes.get(pos) {
+        Some(b'x' | b'X') => {
+            pos += 1;
+            (16u32, pos)
+        }
+        _ => (10u32, pos),
+    };
+    let mut cp: u32 = 0;
+    let mut overflow = false;
+    while let Some(&b) = bytes.get(pos) {
+        if b == b';' {
+            if pos == first_digit {
+                return None;
+            }
+            let valid = !overflow
+                && matches!(
+                    cp,
+                    0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+                );
+            return Some((pos + 1, valid));
+        }
+        let digit = match (radix, b) {
+            (10, b'0'..=b'9') => (b - b'0') as u32,
+            (16, b'0'..=b'9') => (b - b'0') as u32,
+            (16, b'a'..=b'f') => (b - b'a' + 10) as u32,
+            (16, b'A'..=b'F') => (b - b'A' + 10) as u32,
+            _ => return None,
+        };
+        if !overflow {
+            match cp.checked_mul(radix).and_then(|v| v.checked_add(digit)) {
+                Some(v) => cp = v,
+                None => overflow = true,
+            }
+        }
+        pos += 1;
+    }
+    None
 }
 
 /// Strips Roblox `HASH` and `SIGN` chunks from a binary `.rbxm`/`.rbxl` buffer
