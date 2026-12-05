@@ -4,11 +4,11 @@
 const MAX_LEVEL: u8 = 21;
 const START_LEVEL: u8 = 5;
 const HISTORY: usize = 32;
-// The Windows stepped profile is 34 ms through level 13, then
-// ramps to the 19 ms endpoint at level 16.
+// Levels 1..=13 keep Studio's 34 ms floor for weak GPUs; 14..=21 target 60+ FPS
+// (16 ms) so capable GPUs don't settle below 60 FPS under Automatic quality.
 const TARGET_MS: [f32; 21] = [
-    34., 34., 34., 34., 34., 34., 34., 34., 34., 34., 34., 34., 34., 29., 24., 19., 19., 19., 19.,
-    19., 19.,
+    34., 34., 34., 34., 34., 34., 34., 34., 34., 34., 34., 34., 34., 16., 16., 16., 16., 16., 16.,
+    16., 16.,
 ];
 const DRAW_DISTANCE: [f32; 21] = [
     500., 800., 1200., 1600., 1600., 1600., 1600., 1600., 1600., 1600., 1600., 1600., 2200., 3000.,

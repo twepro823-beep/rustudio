@@ -36,9 +36,15 @@ fn flag(a: &J, k: &str, d: bool) -> bool {
 }
 
 fn path_arg(a: &J, k: &str) -> R<PathBuf> {
-    let p = PathBuf::from(req(a, k)?);
+    let raw = req(a, k)?;
+    let p = if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        let home = dirs::home_dir().ok_or("cannot resolve home directory for ~/ path")?;
+        home.join(rest)
+    } else {
+        PathBuf::from(raw)
+    };
     if !p.is_absolute() {
-        return Err(format!("\"{k}\" must be an absolute path (rustudio's working folder isn't the agent's)"));
+        return Err(format!("\"{k}\" must be an absolute path (or ~/...; rustudio's working folder isn't the agent's)"));
     }
     Ok(p)
 }
@@ -489,6 +495,29 @@ impl Editor {
         }
     }
 
+    fn resolve_attributes(
+        class: &str,
+        mut cur: rbx_dom_weak::types::Attributes,
+        attrs: &serde_json::Map<String, J>,
+    ) -> R<rbx_dom_weak::types::Attributes> {
+        for (k, v) in attrs {
+            if v.is_null() {
+                cur.remove(k.as_str());
+                continue;
+            }
+            match rustudio_core::project_values::resolve(class, "Attributes", &json!({ "Attributes": { k.clone(): v } })) {
+                Ok((_, Variant::Attributes(one))) => {
+                    if let Some(x) = one.get(k.as_str()) {
+                        cur.insert(k.clone(), x.clone());
+                    }
+                }
+                Ok(_) => return Err(format!("Nothing was changed. Attribute {k}: not an attribute value")),
+                Err(e) => return Err(format!("Nothing was changed. Attribute {k}: {e}")),
+            }
+        }
+        Ok(cur)
+    }
+
     fn mcp_set_properties(&mut self, a: &J) -> R<ToolResult> {
         let r = self.mcp_resolve(req(a, "path")?)?;
         let class = self.game.doc.class_of(r).ok_or("gone")?.to_string();
@@ -496,31 +525,41 @@ impl Editor {
         let props = a.get("properties").and_then(|p| p.as_object()).unwrap_or(&empty);
         let (mut sets, rename) = Self::mcp_resolve_props(&class, props)?;
         if let Some(attrs) = a.get("attributes").and_then(|p| p.as_object()) {
-            let mut cur = match self.game.doc.prop(r, "Attributes") {
+            let cur = match self.game.doc.prop(r, "Attributes") {
                 Some(Variant::Attributes(at)) => at,
                 _ => Default::default(),
             };
-            for (k, v) in attrs {
-                if v.is_null() {
-                    cur.remove(k.as_str());
-                    continue;
-                }
-                match rustudio_core::project_values::resolve(&class, "Attributes", &json!({ "Attributes": { k.clone(): v } })) {
-                    Ok((_, Variant::Attributes(one))) => {
-                        if let Some(x) = one.get(k.as_str()) {
-                            cur.insert(k.clone(), x.clone());
-                        }
-                    }
-                    Ok(_) => return Err(format!("Nothing was changed. Attribute {k}: not an attribute value")),
-                    Err(e) => return Err(format!("Nothing was changed. Attribute {k}: {e}")),
-                }
-            }
-            sets.push(("Attributes".into(), Variant::Attributes(cur)));
+            let updated = Self::resolve_attributes(&class, cur, attrs)?;
+            sets.push(("Attributes".into(), Variant::Attributes(updated)));
         }
         if let Some(tags) = a.get("tags").and_then(|t| t.as_array()) {
             let mut t = rbx_dom_weak::types::Tags::default();
             for x in tags {
                 t.push(x.as_str().ok_or("Nothing was changed. tags: strings")?);
+            }
+            sets.push(("Tags".into(), Variant::Tags(t)));
+        } else if a.get("add_tags").is_some() || a.get("remove_tags").is_some() {
+            let mut list: Vec<String> = match self.game.doc.prop(r, "Tags") {
+                Some(Variant::Tags(existing)) => existing.iter().map(|s| s.to_string()).collect(),
+                _ => Vec::new(),
+            };
+            if let Some(add) = a.get("add_tags").and_then(|t| t.as_array()) {
+                for x in add {
+                    let s = x.as_str().ok_or("Nothing was changed. add_tags: strings")?;
+                    if !list.iter().any(|t| t == s) {
+                        list.push(s.to_string());
+                    }
+                }
+            }
+            if let Some(rem) = a.get("remove_tags").and_then(|t| t.as_array()) {
+                for x in rem {
+                    let s = x.as_str().ok_or("Nothing was changed. remove_tags: strings")?;
+                    list.retain(|t| t != s);
+                }
+            }
+            let mut t = rbx_dom_weak::types::Tags::default();
+            for s in list {
+                t.push(&s);
             }
             sets.push(("Tags".into(), Variant::Tags(t)));
         }
@@ -567,10 +606,32 @@ impl Editor {
         }
         let empty = serde_json::Map::new();
         let (props, rename) = Self::mcp_resolve_props(class, a.get("properties").and_then(|p| p.as_object()).unwrap_or(&empty))?;
+        let attrs = a
+            .get("attributes")
+            .and_then(|p| p.as_object())
+            .map(|m| Self::resolve_attributes(class, Default::default(), m))
+            .transpose()?;
+        let tags = a
+            .get("tags")
+            .and_then(|t| t.as_array())
+            .map(|arr| {
+                let mut t = rbx_dom_weak::types::Tags::default();
+                for x in arr {
+                    t.push(x.as_str().ok_or("tags: strings")?);
+                }
+                Ok::<_, String>(t)
+            })
+            .transpose()?;
         let name = s(a, "name").map(String::from).or(rename).unwrap_or_else(|| class.to_string());
         let mut b = InstanceBuilder::new(class).with_name(name);
         for (k, v) in props {
             b.add_property(ustr(&k), v);
+        }
+        if let Some(at) = attrs {
+            b.add_property(ustr("Attributes"), Variant::Attributes(at));
+        }
+        if let Some(t) = tags {
+            b.add_property(ustr("Tags"), Variant::Tags(t));
         }
         let r = self.game.doc.insert(parent, b);
         if self.game.doc.dom.get_by_ref(r).map(|i| i.parent()) != Some(parent) {
@@ -639,14 +700,108 @@ impl Editor {
     #[cfg(not(target_arch = "wasm32"))]
     fn mcp_insert_model(&mut self, a: &J) -> R<ToolResult> {
         let file = path_arg(a, "file")?;
+        if let Some(ext) = file.extension().and_then(|e| e.to_str()) {
+            let lower = ext.to_ascii_lowercase();
+            if matches!(lower.as_str(), "rbxl" | "rbxlx") {
+                return Err(format!("{}: is a place file (.{lower}); use open_place instead of insert_model", file.display()));
+            }
+            if !matches!(lower.as_str(), "rbxm" | "rbxmx") {
+                return Err(format!("{}: expected a .rbxm or .rbxmx model file", file.display()));
+            }
+        }
         let parent = match s(a, "parent") {
             Some(p) => self.mcp_resolve(p)?,
             None => self.game.doc.workspace().ok_or("no Workspace")?,
         };
+        let target_pos = match a.get("position") {
+            Some(v) => {
+                let arr = v.as_array().ok_or("position must be [x, y, z]")?;
+                if arr.len() != 3 {
+                    return Err("position must have 3 numbers [x, y, z]".into());
+                }
+                let x = arr[0].as_f64().ok_or("position[0] must be a number")? as f32;
+                let y = arr[1].as_f64().ok_or("position[1] must be a number")? as f32;
+                let z = arr[2].as_f64().ok_or("position[2] must be a number")? as f32;
+                Some([x, y, z])
+            }
+            None => None,
+        };
         let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-        rustudio_core::doc::Document::decode(&bytes).map_err(|e| format!("{}: {e}", file.display()))?;
-        let refs = self.game.doc.paste(&bytes, parent, "Insert model (MCP)");
-        Ok(ToolResult::json(&json!({ "inserted": refs.iter().map(|r| tree::path(&self.game.doc, *r)).collect::<Vec<_>>() })))
+        let refs = self
+            .game
+            .doc
+            .try_paste(&bytes, parent, "Insert model (MCP)")
+            .map_err(|e| format!("{}: {e}", file.display()))?;
+        if let Some(name) = s(a, "name") {
+            if refs.len() == 1 {
+                self.game.doc.rename(refs[0], name);
+            }
+        }
+        if let Some(pos) = target_pos {
+            self.mcp_move_roots_to(&refs, pos);
+        }
+        if flag(a, "select", true) && !refs.is_empty() {
+            self.select(refs.clone());
+        }
+        let paths: Vec<_> = refs.iter().map(|r| tree::path(&self.game.doc, *r)).collect();
+        let ids: Vec<_> = refs.iter().map(|r| tree::id(*r)).collect();
+        Ok(ToolResult::json(&json!({
+            "inserted": paths,
+            "ids": ids,
+            "count": refs.len(),
+        })))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_move_roots_to(&mut self, roots: &[Ref], target: [f32; 3]) {
+        let mut stack = roots.to_vec();
+        let mut part_cframes = Vec::new();
+        let mut pivot_refs = Vec::new();
+        while let Some(r) = stack.pop() {
+            let Some(inst) = self.game.doc.dom.get_by_ref(r) else { continue };
+            if rustudio_core::doc::is_a(inst.class.as_str(), "BasePart") {
+                if let Some(Variant::CFrame(cf)) = self.game.doc.prop(r, "CFrame") {
+                    part_cframes.push((r, cf));
+                }
+            } else if inst.class.as_str() == "Model" {
+                if let Some(Variant::CFrame(cf)) = self.game.doc.prop(r, "WorldPivot") {
+                    pivot_refs.push((r, cf));
+                }
+            }
+            stack.extend_from_slice(inst.children());
+        }
+        if part_cframes.is_empty() && pivot_refs.is_empty() {
+            return;
+        }
+        let center = if !part_cframes.is_empty() {
+            let n = part_cframes.len() as f32;
+            let sum = part_cframes.iter().fold([0.0f32; 3], |acc, (_, cf)| {
+                [acc[0] + cf.position.x, acc[1] + cf.position.y, acc[2] + cf.position.z]
+            });
+            [sum[0] / n, sum[1] / n, sum[2] / n]
+        } else {
+            let p = pivot_refs[0].1.position;
+            [p.x, p.y, p.z]
+        };
+        let dx = target[0] - center[0];
+        let dy = target[1] - center[1];
+        let dz = target[2] - center[2];
+        let mut changes = Vec::with_capacity(part_cframes.len() + pivot_refs.len());
+        for (r, mut cf) in part_cframes {
+            cf.position.x += dx;
+            cf.position.y += dy;
+            cf.position.z += dz;
+            changes.push((r, ustr("CFrame"), Variant::CFrame(cf)));
+        }
+        for (r, mut cf) in pivot_refs {
+            cf.position.x += dx;
+            cf.position.y += dy;
+            cf.position.z += dz;
+            changes.push((r, ustr("WorldPivot"), Variant::CFrame(cf)));
+        }
+        if !changes.is_empty() {
+            self.game.doc.set_props("Position model (MCP)", changes, None);
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1951,5 +2106,30 @@ mod tests {
 
         assert!(super::collect_batch_upload_items(&json!({})).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_arg_expands_tilde_and_rejects_relative() {
+        assert!(super::path_arg(&json!({ "file": "relative/model.rbxm" }), "file").is_err());
+        let p = super::path_arg(&json!({ "file": "~/model.rbxm" }), "file").unwrap();
+        assert!(p.is_absolute());
+        assert!(p.ends_with("model.rbxm"));
+    }
+
+    #[test]
+    fn resolve_attributes_sets_and_removes_values() {
+        let mut cur = rbx_dom_weak::types::Attributes::new();
+        cur.insert("Keep".into(), rbx_dom_weak::types::Variant::Float64(1.0));
+        cur.insert("Drop".into(), rbx_dom_weak::types::Variant::Bool(true));
+        let patch = json!({
+            "Drop": null,
+            "Health": 100,
+            "Label": "Boss",
+        });
+        let updated = super::Editor::resolve_attributes("Part", cur, patch.as_object().unwrap()).unwrap();
+        assert!(updated.get("Drop").is_none());
+        assert_eq!(updated.get("Keep"), Some(&rbx_dom_weak::types::Variant::Float64(1.0)));
+        assert_eq!(updated.get("Health"), Some(&rbx_dom_weak::types::Variant::Float64(100.0)));
+        assert_eq!(updated.get("Label"), Some(&rbx_dom_weak::types::Variant::String("Boss".into())));
     }
 }

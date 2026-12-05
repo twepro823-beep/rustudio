@@ -1120,8 +1120,20 @@ pub fn weak_gpu() -> bool {
 }
 
 /// A Performance row's default when nothing is saved or set.
+/// Leaves `RUSTUDIO_DETERMINISTIC` runs at full quality for parity/fidelity
+/// captures, while interactive sessions default to responsive 60-120+ FPS
+/// settings (user overrides in Settings > Performance always take precedence).
 fn choice_default(key: &str) -> Option<&'static str> {
-    (key == "quality" && weak_gpu()).then_some("automatic")
+    if std::env::var_os("RUSTUDIO_DETERMINISTIC").is_some() {
+        return (key == "quality" && weak_gpu()).then_some("automatic");
+    }
+    match key {
+        "quality" if weak_gpu() => Some("automatic"),
+        "detail" => Some("medium"),
+        "ssao" => Some("off"),
+        "bloom" => Some("off"),
+        _ => None,
+    }
 }
 
 pub fn performance_choice(key: &str) -> usize {
