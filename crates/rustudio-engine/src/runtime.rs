@@ -3117,6 +3117,17 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
         if r == w.d().dom.root_ref() {
             return Err(rt_err("The Parent property of game is locked"));
         }
+        if old == w.d().dom.root_ref() {
+            if let Some(inst) = w.d().dom.get_by_ref(r) {
+                if rustudio_core::doc::is_service(&inst.class) {
+                    let name = inst.name.clone();
+                    return Err(rt_err(format!(
+                        "The Parent property of {name} is locked, current parent: DataModel, new parent {}",
+                        w.full_name(new_parent)
+                    )));
+                }
+            }
+        }
         if new_parent.is_some() {
             if new_parent == r || w.d().is_ancestor(r, new_parent) {
                 return Err(rt_err(

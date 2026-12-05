@@ -733,6 +733,10 @@ pub fn is_service(class: &str) -> bool {
         .is_some_and(|c| c.tags.contains(&ClassTag::Service))
 }
 
+fn can_paste_root_class(class: &str) -> bool {
+    !matches!(class, "DataModel" | "Player" | "Terrain") && !is_service(class)
+}
+
 pub fn is_creatable(class: &str) -> bool {
     is_script_creatable(class) && db().classes.get(class).is_some_and(|c| !c.tags.contains(&ClassTag::Deprecated))
 }
@@ -2300,7 +2304,16 @@ impl Document {
         } else {
             self.default_parent()
         };
-        let roots = tmp.root().children().to_vec();
+        let roots: Vec<Ref> = tmp
+            .root()
+            .children()
+            .iter()
+            .copied()
+            .filter(|r| {
+                tmp.get_by_ref(*r)
+                    .is_some_and(|i| can_paste_root_class(&i.class))
+            })
+            .collect();
         let mut changes = Vec::new();
         for r in &roots {
             tmp.transfer(*r, &mut self.dom, parent);
@@ -2332,7 +2345,16 @@ impl Document {
         for (bytes, parent) in groups {
             let Ok(mut tmp) = Self::decode(&bytes) else { continue };
             let parent = if self.exists(parent) { parent } else { self.default_parent() };
-            let roots = tmp.root().children().to_vec();
+            let roots: Vec<Ref> = tmp
+                .root()
+                .children()
+                .iter()
+                .copied()
+                .filter(|r| {
+                    tmp.get_by_ref(*r)
+                        .is_some_and(|i| can_paste_root_class(&i.class))
+                })
+                .collect();
             for r in &roots {
                 tmp.transfer(*r, &mut self.dom, parent);
                 changes.push(Change::Create { r: *r, parent });
@@ -3906,6 +3928,34 @@ mod studio_defaults_tests {
             Some(rbx_types::Variant::String(s)) => assert_eq!(s, "print(\"&#24;\")"),
             other => panic!("unexpected Source property: {other:?}"),
         }
+    }
+
+    #[test]
+    fn try_paste_rejects_services_and_datamodel() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let rbxmx = concat!(
+            "<roblox version=\"4\">\n",
+            "  <Item class=\"Player\" referent=\"RBXFE8A533DC6B94D2F8EF52B965A23A6DE\">\n",
+            "    <Properties><string name=\"Name\">Player</string></Properties>\n",
+            "  </Item>\n",
+            "  <Item class=\"ServerScriptService\" referent=\"RBXFE8A533DC6B94D2F8EF52B965A23A6DE\">\n",
+            "    <Properties><string name=\"Name\">ServerScriptService</string></Properties>\n",
+            "  </Item>\n",
+            "  <Item class=\"ServerStorage\" referent=\"RBXFE8A533DC6B94D2F8EF52B965A23A6DE\">\n",
+            "    <Properties><string name=\"Name\">ServerStorage</string></Properties>\n",
+            "  </Item>\n",
+            "  <Item class=\"DataModel\" referent=\"RBXFE8A533DC6B94D2F8EF52B965A23A6DE\">\n",
+            "    <Properties><string name=\"Name\">DataModel</string></Properties>\n",
+            "  </Item>\n",
+            "  <Item class=\"Part\" referent=\"RBX1\">\n",
+            "    <Properties><string name=\"Name\">ValidPart</string></Properties>\n",
+            "  </Item>\n",
+            "</roblox>\n",
+        );
+        let inserted = doc.try_paste(rbxmx.as_bytes(), ws, "Insert").unwrap();
+        assert_eq!(inserted.len(), 1, "only ValidPart should be inserted, got {inserted:?}");
+        assert_eq!(doc.dom.get_by_ref(inserted[0]).unwrap().name, "ValidPart");
     }
 }
 
