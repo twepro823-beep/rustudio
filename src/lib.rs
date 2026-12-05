@@ -51,6 +51,8 @@ pub mod christmas;
 pub mod bin_dump;
 #[cfg(unix)]
 pub mod control;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod autosave;
 pub mod debug_report;
 pub mod device_sim;
 #[cfg(not(target_arch = "wasm32"))]

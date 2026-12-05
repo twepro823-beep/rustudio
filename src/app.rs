@@ -361,6 +361,8 @@ pub struct Editor {
     /// Deferred action waiting for an async save (Roblox upload or Save As dialog)
     /// triggered from `confirm_discard`.
     pub confirm_saving: Option<PendingAfterSave>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub autosave: crate::autosave::AutosaveState,
     /// Selection as of the last Explorer sync.
     pub last_selection: Vec<Ref>,
     /// CPU time of the last frame's update + draw submission (ms).
@@ -800,6 +802,8 @@ impl RustudioApp {
             fps: 0.0,
             confirm_discard: None,
             confirm_saving: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            autosave: crate::autosave::AutosaveState::default(),
             last_selection: Vec::new(),
             last_work_ms: 0.0,
             project: None,
@@ -841,6 +845,10 @@ impl RustudioApp {
             && std::env::var_os("RUSTUDIO_DETERMINISTIC").is_none()
         {
             ed.ui.debug_report.note_unseen_crashes(unseen_crashes);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !ed.harness.run.no_ui && std::env::var_os("RUSTUDIO_DETERMINISTIC").is_none() {
+            ed.autosave.scan_startup();
         }
         if ed.game.renderer.is_none() && !ed.harness.run.no_render {
             ed.error("No wgpu renderer available; the 3D viewport is disabled.");
@@ -1190,6 +1198,8 @@ impl Editor {
         self.ui.dock_moves.clear();
         self.ui.panel_requests.retain(|(tab, _)| !matches!(tab, Tab::Script(_)));
         self.game.doc = doc;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.autosave.clear_current(self.game.doc.revision);
         self.game.edit_audio.reset();
         self.game.scene = Scene::default();
         self.drag = None;
@@ -1619,7 +1629,11 @@ impl Editor {
 
     pub fn save_to(&mut self, p: PathBuf) {
         match self.with_restored_anim_pose(|ed| ed.game.doc.save_to(&p)) {
-            Ok(()) => self.system(format!("Saved to '{}'", p.display())),
+            Ok(()) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.autosave.clear_current(self.game.doc.revision);
+                self.system(format!("Saved to '{}'", p.display()));
+            }
             Err(e) => self.error(format!("Save failed: {e}")),
         }
     }
@@ -2648,6 +2662,8 @@ impl Editor {
                 // Cleanly close any live Team Create session (sends QUIC
                 // CONNECTION_CLOSE and flushes pending DraftStore files) before exit.
                 self.disconnect_live_session();
+                #[cfg(not(target_arch = "wasm32"))]
+                self.autosave.clear_current(self.game.doc.revision);
                 crate::studio_settings::flush();
                 rustudio_core::rustudio_settings::flush();
                 std::process::exit(0)
@@ -2673,7 +2689,11 @@ impl Editor {
             .or_else(|| std::env::current_exe().ok())
             .unwrap_or_else(|| PathBuf::from("rustudio"));
         match std::process::Command::new(&exe).args(&args).spawn() {
-            Ok(_) => std::process::exit(0),
+            Ok(_) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.autosave.clear_current(self.game.doc.revision);
+                std::process::exit(0)
+            }
             Err(e) => self.error(format!("Restart failed: couldn't start {}: {e}", exe.display())),
         }
     }
@@ -2967,6 +2987,108 @@ impl Editor {
             if go {
                 self.perform(action);
             }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn autosave_tick(&mut self) {
+        if self.harness.run.no_ui || std::env::var_os("RUSTUDIO_DETERMINISTIC").is_some() {
+            return;
+        }
+        if self.game.doc.kind != DocKind::Place || self.project.is_some() {
+            return;
+        }
+        let enabled = crate::studio_settings::flag("Studio", "Auto-Recovery Enabled", true);
+        let interval = crate::studio_settings::studio("Auto-Recovery Interval (Minutes)", 5.0).max(1.0) as u64;
+        let is_dirty = self.game.doc.dirty();
+        let revision = self.game.doc.revision;
+        let playing = self.game.play.is_some();
+        let doc = &self.game.doc;
+        self.autosave.tick(enabled, interval, is_dirty, revision, playing, || {
+            let (dom, roots) = doc.save_snapshot();
+            (dom, roots, doc.title.clone(), doc.path.clone())
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn autosave_recovery_ui(&mut self, ctx: &egui::Context) {
+        if !self.autosave.recovery_modal_open || self.autosave.pending_recovery.is_empty() {
+            return;
+        }
+        let mut recover_idx: Option<usize> = None;
+        let mut discard_idx: Option<usize> = None;
+        let mut discard_all = false;
+        let mut dismiss = false;
+        egui::Modal::new(egui::Id::new("autosave_recovery")).show(ctx, |ui| {
+            ui.set_min_width(420.0);
+            ui.label(RichText::new("Recover unsaved work?").strong());
+            ui.label("Rustudio found auto-saved place backups from a previous session:");
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                for (i, item) in self.autosave.pending_recovery.iter().enumerate() {
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&item.entry.title).strong());
+                                if let Some(orig) = &item.entry.original_path {
+                                    ui.label(RichText::new(orig.display().to_string()).small());
+                                } else {
+                                    ui.label(RichText::new("Unsaved place").small());
+                                }
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Discard").clicked() {
+                                    discard_idx = Some(i);
+                                }
+                                if ui.button("Recover").clicked() {
+                                    recover_idx = Some(i);
+                                }
+                            });
+                        });
+                    });
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Discard All").clicked() {
+                    discard_all = true;
+                }
+                if ui.button("Decide Later").clicked() {
+                    dismiss = true;
+                }
+            });
+        });
+
+        if let Some(i) = recover_idx {
+            let item = self.autosave.pending_recovery.remove(i);
+            match Document::open(&item.rbxl_path) {
+                Ok(mut d) => {
+                    d.title = item.entry.title.clone();
+                    d.path = item.entry.original_path.clone();
+                    d.revision = d.revision.saturating_add(1);
+                    self.set_document(d);
+                    self.start.visible = false;
+                    self.info(format!("Recovered unsaved work for '{}'", item.entry.title));
+                    crate::autosave::remove_recovery_files(&item);
+                }
+                Err(e) => {
+                    self.error(format!("Could not recover {}: {e}", item.rbxl_path.display()));
+                }
+            }
+            self.autosave.recovery_modal_open = false;
+        } else if let Some(i) = discard_idx {
+            let item = self.autosave.pending_recovery.remove(i);
+            crate::autosave::remove_recovery_files(&item);
+            if self.autosave.pending_recovery.is_empty() {
+                self.autosave.recovery_modal_open = false;
+            }
+        } else if discard_all {
+            for item in self.autosave.pending_recovery.drain(..) {
+                crate::autosave::remove_recovery_files(&item);
+            }
+            self.autosave.recovery_modal_open = false;
+        } else if dismiss {
+            self.autosave.recovery_modal_open = false;
         }
     }
 }
@@ -3393,6 +3515,8 @@ impl RustudioApp {
 
 impl eframe::App for RustudioApp {
     fn on_exit(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.ed.autosave.clear_current(self.ed.game.doc.revision);
         crate::studio_settings::flush();
         rustudio_core::rustudio_settings::flush();
         rustudio_render::pipeline_cache::save(true);
@@ -3901,6 +4025,8 @@ impl RustudioApp {
         // The Start Page replaces the editor's chrome until something opens.
         if ed.start_page_ui(ui) {
             ed.confirm_ui(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        ed.autosave_recovery_ui(&ctx);
             ed.debug_report_ui(&ctx);
             ed.manage_addons_ui(&ctx);
             ed.addon_permissions_ui(&ctx);
@@ -3951,6 +4077,8 @@ impl RustudioApp {
             ed.user_screenshot_tick(&ctx);
             rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, ed.game.viewport_rect);
             ed.confirm_ui(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        ed.autosave_recovery_ui(&ctx);
             ed.account_window(&ctx);
             if ed.builtin_tools.use_native(rustudio_core::rustudio_settings::BuiltinTool::RigBuilder) {
                 ed.character_builder_window(&ctx);
@@ -4223,6 +4351,8 @@ impl RustudioApp {
         ed.user_screenshot_tick(&ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, ed.game.viewport_rect);
         ed.confirm_ui(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        ed.autosave_recovery_ui(&ctx);
         ed.account_window(&ctx);
         if ed.native_tool_loaded(crate::plugin_host::builtin_suite::RIG_BUILDER_ID) {
             ed.character_builder_window(&ctx);
@@ -4252,6 +4382,8 @@ impl RustudioApp {
         ed.mcp_tick(&ctx);
         ed.assistant_tick(&ctx);
         ed.edit_audio_tick();
+        #[cfg(not(target_arch = "wasm32"))]
+        ed.autosave_tick();
         ed.ui_shots_tick(&ctx);
         let work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         ed.last_work_ms = work_ms;

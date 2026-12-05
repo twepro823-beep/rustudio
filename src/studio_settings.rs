@@ -114,6 +114,8 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("Studio", "Auto Indent Rule"),
     ("Studio", "Format On Type"),
     ("Studio", "Auto Clean Empty Line"),
+    ("Studio", "Auto-Recovery Enabled"),
+    ("Studio", "Auto-Recovery Interval (Minutes)"),
     ("PhysicsSettings", "AllowSleep"),
     ("PhysicsSettings", "AreAnchorsShown"),
     ("RenderSettings", "ShowBoundingBoxes"),

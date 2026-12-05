@@ -188,6 +188,7 @@ impl Editor {
             "about" | "exit" | "studio_settings" | "debug_report" => (true, None),
             "debug_logging" => (true, Some(crate::debug_report::is_debug_logging_enabled())),
             "logs_folder" => (!cfg!(target_arch = "wasm32"), None),
+            "auto_saves" => (!cfg!(target_arch = "wasm32"), None),
             "customize_shortcuts" => (true, Some(self.plugin_bar.shortcuts.open)),
             "manage_addons" => (true, Some(self.ui.manage_addons.open)),
             "command_palette" => (true, Some(self.ui.command_palette.open)),
@@ -557,6 +558,12 @@ impl Editor {
             "logs_folder" => {
                 if let Err(error) = rustudio_core::diagnostics::open_folder() {
                     self.error(format!("Could not open the logs folder: {error}"));
+                }
+            }
+            "auto_saves" => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Err(error) = crate::autosave::open_folder() {
+                    self.error(format!("Could not open the auto saves folder: {error}"));
                 }
             }
             "studio_settings" => self.ui.studio_settings.open = true,
