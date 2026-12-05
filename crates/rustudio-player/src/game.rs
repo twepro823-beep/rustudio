@@ -364,17 +364,23 @@ impl Game {
     }
 
     pub fn new(render_state: Option<egui_wgpu::RenderState>) -> Self {
+        let mut gpu_name = None;
         let renderer = render_state.as_ref().map(|rs| {
             rustudio_render::gpu_health::watch(&rs.adapter, &rs.device);
             // Weak-GPU mode and the renderer's binding set (gpu_caps.rs),
             // before automatic_quality below takes its first level.
             let caps = rustudio_render::gpu_caps::GpuCaps::of_adapter(&rs.adapter, &rs.device);
+            gpu_name = Some(rs.adapter.get_info().name);
             rustudio_core::rustudio_settings::set_weak_gpu(rustudio_render::gpu_caps::decide_lowend(&caps));
             // The driver's pipeline cache from the last run, before the
             // first pipelines are made (pipeline_cache.rs).
             rustudio_render::pipeline_cache::init(&rs.device, &rs.adapter.get_info(), rustudio_core::assets::cache_dir());
             Renderer::with_caps(&rs.device, &rs.queue, &caps)
         });
+        let mut automatic_quality = rustudio_render::quality::Automatic::default();
+        if let Some(name) = gpu_name {
+            automatic_quality.set_gpu_key(name);
+        }
         Self {
             phys: Default::default(),
             fullscreen: false,
@@ -426,7 +432,7 @@ impl Game {
             grab_use_confined: !rustudio_engine::mouse_lock::platform_locks(),
             render_state,
             renderer,
-            automatic_quality: Default::default(),
+            automatic_quality,
             quality_frame_at: None,
             quality_cpu_ms: 0.0,
             highlight_index: None,

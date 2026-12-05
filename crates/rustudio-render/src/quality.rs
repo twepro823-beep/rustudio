@@ -169,6 +169,7 @@ impl History {
 
 pub struct Automatic {
     level: u8,
+    gpu_key: Option<String>,
     times: History,
     averages: History,
     render_times: History,
@@ -190,6 +191,7 @@ impl Default for Automatic {
     fn default() -> Self {
         Self {
             level: if rustudio_core::rustudio_settings::weak_gpu() { WEAK_START_LEVEL } else { START_LEVEL },
+            gpu_key: None,
             times: History::default(),
             averages: History::default(),
             render_times: History::default(),
@@ -204,6 +206,15 @@ impl Default for Automatic {
 }
 
 impl Automatic {
+    /// Binds this ladder to a GPU adapter name, restoring the last learned
+    /// level for that GPU if one was saved in a previous session.
+    pub fn set_gpu_key(&mut self, gpu: String) {
+        if let Some(saved) = rustudio_core::rustudio_settings::automatic_quality_level(&gpu) {
+            self.level = saved.clamp(1, MAX_LEVEL);
+        }
+        self.gpu_key = Some(gpu);
+    }
+
     pub fn profile(&self) -> Profile {
         static FIXED: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
         let fixed = FIXED.get_or_init(|| {
@@ -281,6 +292,9 @@ impl Automatic {
             );
         }
         self.level = if up { self.level + 1 } else { self.level - 1 };
+        if let Some(ref gpu) = self.gpu_key {
+            rustudio_core::rustudio_settings::set_automatic_quality_level(gpu, self.level);
+        }
         self.times = History::default();
         self.averages = History::default();
         self.render_times = History::default();
@@ -386,5 +400,22 @@ mod tests {
         assert!(Profile::at(16).depth_of_field());
         assert!(!Profile::at(15).sun_rays());
         assert!(Profile::at(16).sun_rays());
+    }
+
+    #[test]
+    fn learned_level_persists_per_gpu() {
+        let gpu = format!("test-gpu-{}", std::process::id());
+        let mut a = Automatic::default();
+        a.set_gpu_key(gpu.clone());
+        let start = a.profile().level();
+        for _ in 0..5 {
+            a.observe(80.0, None);
+        }
+        let lowered = a.profile().level();
+        assert_eq!(lowered, start - 1);
+
+        let mut b = Automatic::default();
+        b.set_gpu_key(gpu);
+        assert_eq!(b.profile().level(), lowered);
     }
 }

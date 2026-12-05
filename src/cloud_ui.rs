@@ -213,11 +213,28 @@ fn format_cloud_save_failed(vt: VersionType, place_name: &str) -> String {
     }
 }
 
+const MAX_LIVE_SAVE_ATTEMPTS: u8 = 3;
+const MAX_LIVE_RECONNECT_ATTEMPTS: u32 = 5;
+
 struct LiveSave {
     revision: u64,
     vt: VersionType,
     from_dialog: bool,
     sent: Option<std::time::Instant>,
+    attempts: u8,
+}
+
+struct LiveReconnect {
+    universe: u64,
+    place: u64,
+    doc_id: u64,
+    attempt: u32,
+    next_at: std::time::Instant,
+    ask_dirty_choice: bool,
+}
+
+fn reconnect_backoff_secs(attempt: u32) -> u64 {
+    1u64 << attempt.min(4) // 1, 2, 4, 8, 16 s
 }
 
 /// One Team Create edit that did not reach the server.
@@ -358,6 +375,7 @@ pub struct CloudUi {
     play_when_loaded: Option<rustudio_engine::runtime::RunMode>,
     /// The live session that ended while its document stays open.
     ended_live: Option<live_status::EndedLive>,
+    live_reconnect: Option<LiveReconnect>,
     /// Team Create account-risk confirmation pending before joining a live session.
     tc_confirm: Option<CloudOrigin>,
     /// User acknowledged the unofficial Team Create protocol warning this session
@@ -477,6 +495,7 @@ impl CloudUi {
             opening: 0,
             play_when_loaded: None,
             ended_live: None,
+            live_reconnect: None,
             tc_confirm: None,
             tc_risk_accepted: std::env::var_os("RUSTUDIO_TC_SKIP_WARNING").is_some()
                 || tc_warning_persisted(),
@@ -2195,7 +2214,16 @@ impl Editor {
                     self.fail_live_save(&mut live, "The live server does not expose saving yet");
                 }
             } else if save.sent.is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(120)) {
-                self.fail_live_save(&mut live, "The Team Create server has not confirmed the save; check Version History before retrying");
+                if save.attempts < MAX_LIVE_SAVE_ATTEMPTS {
+                    save.attempts += 1;
+                    save.sent = None;
+                    let attempt = save.attempts;
+                    self.info(format!(
+                        "Team Create: still saving… (retrying {attempt}/{MAX_LIVE_SAVE_ATTEMPTS})"
+                    ));
+                } else {
+                    self.fail_live_save(&mut live, "The Team Create server has not confirmed the save; check Version History before retrying");
+                }
             }
         }
         let mut keep = true;
@@ -2859,7 +2887,19 @@ impl Editor {
                     self.error(format!("Team Create: {e}")); self.note_live_ended(&live, &e); self.cloud.open_error = Some(e); self.report_live_loss(&live); keep = false; break;
                 }
                 LiveEvent::Disconnected(e) => {
-                    if live.document_id.is_none() { if let Some(j) = self.cloud.join.as_mut() { j.fail(e.clone()); } }
+                    if live.document_id.is_none() {
+                        if let Some(j) = self.cloud.join.as_mut() { j.fail(e.clone()); }
+                    } else if live.document_id == Some(self.game.doc.id) && self.cloud.live_reconnect.is_none() {
+                        let delay = reconnect_backoff_secs(0);
+                        self.cloud.live_reconnect = Some(LiveReconnect {
+                            universe: live.universe,
+                            place: live.place,
+                            doc_id: self.game.doc.id,
+                            attempt: 1,
+                            next_at: std::time::Instant::now() + std::time::Duration::from_secs(delay),
+                            ask_dirty_choice: false,
+                        });
+                    }
                     let reason = disconnect_reason(&e);
                     self.warn(format!("Team Create disconnected: {reason}"));
                     self.note_live_ended(&live, &reason);
@@ -3393,7 +3433,7 @@ impl Editor {
             if live.drafts.has_unsubmitted() {
                 return Err("Commit or discard your script drafts before saving the live place".into());
             }
-            live.save_pending = Some(LiveSave { revision: self.game.doc.revision, vt, from_dialog, sent: None });
+            live.save_pending = Some(LiveSave { revision: self.game.doc.revision, vt, from_dialog, sent: None, attempts: 0 });
             if from_dialog {
                 self.cloud.upload_result = None;
             }
@@ -3536,10 +3576,12 @@ impl Editor {
         self.cloud.conflict = None;
         self.cloud.save_error = None;
         self.cloud.confirm_copy_save = None;
+        self.cloud.live_reconnect = None;
     }
 
     pub fn cloud_windows(&mut self, ctx: &egui::Context) {
         self.cloud_poll(ctx);
+        self.live_reconnect_tick(ctx);
         self.live_collaborators_window(ctx);
         self.picker_window(ctx);
         self.place_info_window(ctx);
@@ -3548,6 +3590,104 @@ impl Editor {
         self.tc_confirm_modal(ctx);
         self.save_error_modal(ctx);
         self.join_modal(ctx);
+    }
+
+    fn live_reconnect_tick(&mut self, ctx: &egui::Context) {
+        let Some(mut rec) = self.cloud.live_reconnect.take() else { return };
+        if self.game.doc.id != rec.doc_id || self.cloud.live.is_some() {
+            return;
+        }
+        if self.cloud.join.is_some() {
+            self.cloud.live_reconnect = Some(rec);
+            return;
+        }
+        if rec.ask_dirty_choice {
+            let mut choice: Option<bool> = None;
+            egui::Modal::new(egui::Id::new("tc_reconnect_dirty")).show(ctx, |ui| {
+                ui.label(egui::RichText::new("Rejoin Team Create with unsaved local edits?").strong());
+                ui.label("Your local copy has unsaved edits since the disconnect. Rejoining replaces the view with the server's copy (a local backup will be parked in Auto Saves).");
+                ui.horizontal(|ui| {
+                    if ui.button("Take server's (backup local)").clicked() {
+                        choice = Some(true);
+                    }
+                    if ui.button("Keep local copy").clicked() {
+                        choice = Some(false);
+                    }
+                });
+            });
+            match choice {
+                Some(true) => {
+                    let (dom, roots) = self.game.doc.save_snapshot();
+                    let stem = crate::autosave::autosave_stem(&format!("{}-tc-backup", self.game.doc.title), std::process::id());
+                    let _ = crate::autosave::write_autosave_to_dir(
+                        &crate::autosave::dir(),
+                        &stem,
+                        &dom,
+                        &roots,
+                        &self.game.doc.title,
+                        self.game.doc.path.clone(),
+                        std::process::id(),
+                    );
+                    self.info(format!("Reconnecting to Team Create (attempt {}/{MAX_LIVE_RECONNECT_ATTEMPTS})…", rec.attempt));
+                    self.open_team_create(rec.universe, rec.place);
+                    return;
+                }
+                Some(false) => {
+                    self.info("Kept local copy; Team Create auto-reconnect cancelled");
+                    return;
+                }
+                None => {
+                    self.cloud.live_reconnect = Some(rec);
+                    return;
+                }
+            }
+        }
+
+        let mut cancel = false;
+        egui::Area::new(egui::Id::new("tc_reconnect_banner"))
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 38.0])
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "Reconnecting to Team Create… (attempt {}/{MAX_LIVE_RECONNECT_ATTEMPTS})",
+                            rec.attempt
+                        ));
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        if cancel {
+            self.info("Team Create auto-reconnect cancelled; local copy remains editable");
+            return;
+        }
+
+        let now = std::time::Instant::now();
+        if now >= rec.next_at {
+            if self.game.doc.dirty() {
+                rec.ask_dirty_choice = true;
+                self.cloud.live_reconnect = Some(rec);
+                ctx.request_repaint();
+                return;
+            }
+            if rec.attempt >= MAX_LIVE_RECONNECT_ATTEMPTS {
+                self.warn("Could not reconnect to Team Create after 5 attempts; your local copy remains editable");
+                return;
+            }
+            self.info(format!(
+                "Reconnecting to Team Create (attempt {}/{MAX_LIVE_RECONNECT_ATTEMPTS})…",
+                rec.attempt
+            ));
+            let next_attempt = rec.attempt + 1;
+            let delay = reconnect_backoff_secs(rec.attempt);
+            rec.attempt = next_attempt;
+            rec.next_at = now + std::time::Duration::from_secs(delay);
+            self.open_team_create(rec.universe, rec.place);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        self.cloud.live_reconnect = Some(rec);
     }
 
     pub(crate) fn begin_team_create_join(&mut self, o: CloudOrigin) {
@@ -4771,5 +4911,15 @@ mod saved_terrain_tests {
             super::format_cloud_save_failed(VT::Saved, "Lobby"),
             "Lobby save failed."
         );
+    }
+
+    #[test]
+    fn reconnect_backoff_grows_exponentially_to_16s() {
+        assert_eq!(super::reconnect_backoff_secs(0), 1);
+        assert_eq!(super::reconnect_backoff_secs(1), 2);
+        assert_eq!(super::reconnect_backoff_secs(2), 4);
+        assert_eq!(super::reconnect_backoff_secs(3), 8);
+        assert_eq!(super::reconnect_backoff_secs(4), 16);
+        assert_eq!(super::reconnect_backoff_secs(5), 16);
     }
 }

@@ -1119,19 +1119,41 @@ pub fn weak_gpu() -> bool {
     WEAK_GPU.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Last learned Automatic quality level (1..=21) for the given GPU adapter name.
+pub fn automatic_quality_level(gpu: &str) -> Option<u8> {
+    saved_value("auto_quality_levels")?
+        .as_object()?
+        .get(gpu)?
+        .as_u64()
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|&v| (1..=21).contains(&v))
+}
+
+/// Persists the learned Automatic quality level (1..=21) for `gpu`.
+pub fn set_automatic_quality_level(gpu: &str, level: u8) {
+    let level = level.clamp(1, 21);
+    let mut map = saved_value("auto_quality_levels")
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    if map.get(gpu).and_then(|v| v.as_u64()) == Some(u64::from(level)) {
+        return;
+    }
+    map.insert(gpu.to_string(), Value::from(level));
+    set("auto_quality_levels", Some(Value::Object(map)));
+}
+
 /// A Performance row's default when nothing is saved or set.
 /// Leaves `RUSTUDIO_DETERMINISTIC` runs at full quality for parity/fidelity
-/// captures, while interactive sessions default to responsive 60-120+ FPS
-/// settings (user overrides in Settings > Performance always take precedence).
+/// captures. Interactive sessions keep `detail = high` and `bloom = on` so
+/// all local lights, reflections, and Neon glow work identically to Studio,
+/// while defaulting `ssao = off` (saves ~3 ms/frame on entry/mid GPUs).
 fn choice_default(key: &str) -> Option<&'static str> {
     if std::env::var_os("RUSTUDIO_DETERMINISTIC").is_some() {
         return (key == "quality" && weak_gpu()).then_some("automatic");
     }
     match key {
         "quality" if weak_gpu() => Some("automatic"),
-        "detail" => Some("medium"),
         "ssao" => Some("off"),
-        "bloom" => Some("off"),
         _ => None,
     }
 }
